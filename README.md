@@ -92,7 +92,23 @@ Service	Technologies
 Frontend App (frontend/)	React 18, TypeScript, Vite, Tailwind CSS, Fabric.js v5, PDF.js, Zustand, Lucide Icons
 Backend API (backend/)	Node.js, Express, TypeScript, Prisma ORM, Neon Serverless PostgreSQL, ExcelJS, Socket.io
 PDF Vision Service (pdf-service/)	Python 3.10+, FastAPI, PyMuPDF (fitz), OpenCV, Pillow, Google GenAI SDK (gemini-3.6-flash)
-🚀 Quick Start Guide
+## 🚀 Quick Start Guide
+
+### **⚡ Fast Start (Automated)**
+Run the PowerShell startup script to launch all services automatically:
+```powershell
+.\start-all-services.ps1
+```
+This opens 3 terminals and starts all services in the correct order!
+
+### **📖 Detailed Guides**
+- **Quick Reference:** [QUICK_START.md](./QUICK_START.md) - One-page startup guide
+- **Complete Guide:** [START_PROJECT.md](./START_PROJECT.md) - Detailed instructions with troubleshooting
+
+---
+
+## 🚀 Manual Start (Original Instructions)
+
 1. Python PDF Processing Microservice
 code
 Bash

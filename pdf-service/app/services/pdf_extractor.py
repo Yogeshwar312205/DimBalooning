@@ -12,12 +12,26 @@ from PIL import Image
 import cv2
 from dotenv import load_dotenv
 
+# Import dynamic API key loader
+import sys
+from pathlib import Path
+sys.path.append(str(Path(__file__).parent.parent))
+from utils.api_key_loader import load_api_keys, get_key_stats
+
 load_dotenv()
 
-raw_keys = os.getenv("GEMINI_API_KEYS") or os.getenv("GEMINI_API_KEY", "")
-API_KEYS = [k.strip() for k in raw_keys.split(",") if k.strip()]
+# Dynamically load all API keys (supports numbered keys, comma-separated, or single key)
+API_KEYS = load_api_keys()
 VISION_MODEL = os.getenv("VISION_MODEL", "gemini-3.6-flash")
 CONCURRENCY_LIMIT = int(os.getenv("CONCURRENCY_LIMIT", "1"))
+
+# Log key statistics on startup
+stats = get_key_stats()
+print(f"🔑 [API Keys] Loaded {stats['total_keys']} key(s) from {stats['source']}")
+if stats['has_rotation_enabled']:
+    print(f"🔄 [API Keys] Rotation enabled with {stats['total_keys']} keys")
+else:
+    print(f"⚠️  [API Keys] Rotation disabled (need 2+ keys, currently have {stats['total_keys']})")
 
 semaphore = asyncio.Semaphore(CONCURRENCY_LIMIT)
 
@@ -292,18 +306,25 @@ async def call_gemini_vision_tile(tile_pil: Image.Image, tile_id: int) -> List[D
             except asyncio.TimeoutError:
                 print(f"⏱️ [Gemini AI] Tile {tile_id} timed out. Rotating key and retrying...")
                 await key_pool.rotate_key()
+                await asyncio.sleep(2.0)  # Wait 2s after timeout before retry
             except Exception as ex:
                 err_msg = str(ex)
-                if "429" in err_msg or "RESOURCE_EXHAUSTED" in err_msg:
+                # Handle rate limiting (429), resource exhaustion, and high demand (503)
+                if "429" in err_msg or "RESOURCE_EXHAUSTED" in err_msg or "503" in err_msg or "UNAVAILABLE" in err_msg:
                     rotated = await key_pool.rotate_key()
                     if rotated:
-                        print(f"🔄 [Vision Fallback] 429 on tile {tile_id}. Swapped API key -> retrying...")
-                        await asyncio.sleep(0.5)
+                        error_type = "429/EXHAUSTED" if ("429" in err_msg or "RESOURCE_EXHAUSTED" in err_msg) else "503/UNAVAILABLE"
+                        print(f"🔄 [Vision Fallback] {error_type} on tile {tile_id}. Swapped API key -> retrying...")
+                        # Exponential backoff: wait longer on each retry
+                        wait_time = min(2.0 * (attempt + 1), 10.0)  # 2s, 4s, 6s, 8s, 10s max
+                        await asyncio.sleep(wait_time)
                         continue
                     else:
-                        await asyncio.sleep(8.0)
+                        print(f"⚠️ [Vision Fallback] All keys exhausted on tile {tile_id}. Waiting 15s before retry...")
+                        await asyncio.sleep(15.0)
+                        continue
                 else:
-                    print(f"⚠️ [Vision Fallback] Error on tile {tile_id}: {ex}")
+                    print(f"⚠️ [Vision Fallback] Unrecoverable error on tile {tile_id}: {ex}")
                     return []
         return []
 
