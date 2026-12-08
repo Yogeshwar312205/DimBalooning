@@ -221,7 +221,11 @@ export async function createBalloon(req: AuthRequest, res: Response) {
 
 export async function autoDetectBalloons(req: AuthRequest, res: Response) {
   try {
-    const { inspectionSessionId, pageNumber = 1 } = req.body;
+    const {
+      inspectionSessionId,
+      pageNumber = 1,
+      extractionMode = 'auto'
+    } = req.body;
     if (!inspectionSessionId) {
       return res.status(400).json({ error: 'inspectionSessionId is required' });
     }
@@ -247,7 +251,17 @@ export async function autoDetectBalloons(req: AuthRequest, res: Response) {
       return res.status(404).json({ error: `PDF file not found on server disk at ${drawingPath}` });
     }
 
-    const extractedData = await extractAllDimensionsFromPdf(drawingPath, pageNumber);
+    if (!['auto', 'vector', 'non-vector'].includes(extractionMode)) {
+      return res.status(400).json({
+        error: 'extractionMode must be auto, vector, or non-vector'
+      });
+    }
+
+    const extractedData = await extractAllDimensionsFromPdf(
+      drawingPath,
+      pageNumber,
+      extractionMode
+    );
 
     if (!extractedData.success || !extractedData.items || extractedData.items.length === 0) {
       const msg = extractedData.error || 'No dimension callouts detected on this page.';

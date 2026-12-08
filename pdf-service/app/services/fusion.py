@@ -10,6 +10,21 @@ Date: October 2026
 
 from typing import List, Dict, Any, Tuple, Optional
 import math
+import sys
+import builtins
+
+
+def _console_print(message: str) -> None:
+    """Keep diagnostics from failing on Windows consoles that lack Unicode glyphs."""
+    try:
+        builtins.print(message)
+    except UnicodeEncodeError:
+        encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+        safe_message = message.encode(encoding, errors="replace").decode(encoding)
+        builtins.print(safe_message)
+
+
+print = _console_print
 
 
 def calculate_iou(bbox1: Dict[str, float], bbox2: Dict[str, float]) -> float:
@@ -118,6 +133,13 @@ def are_candidates_duplicate(
     Returns:
         Tuple of (is_duplicate: bool, confidence: float, reason: str)
     """
+    if (
+        cand1.get("pageNumber") is not None
+        and cand2.get("pageNumber") is not None
+        and cand1.get("pageNumber") != cand2.get("pageNumber")
+    ):
+        return (False, 0.0, "different_pages")
+
     # Extract bounding boxes
     bbox1 = cand1.get('bbox', {
         'x0': cand1.get('normX', 0) - 0.01,

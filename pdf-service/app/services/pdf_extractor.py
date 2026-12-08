@@ -1,19 +1,29 @@
 import fitz  # PyMuPDF
+import os
 import re
 from typing import Dict, Any, Optional, List
 
-_ocr_reader = None
+def is_raster_page(page: Any, width: float, height: float, word_count: int) -> bool:
+    """Detect full-page scans without treating small raster logos as scanned pages."""
+    if word_count == 0:
+        return bool(page.get_images(full=True))
 
-def get_ocr_reader():
-    global _ocr_reader
-    if _ocr_reader is None:
-        try:
-            import easyocr
-            _ocr_reader = easyocr.Reader(['en'], gpu=False)
-        except Exception as e:
-            print("EasyOCR initialization failed:", e)
-            _ocr_reader = False
-    return _ocr_reader if _ocr_reader is not False else None
+    page_area = max(width * height, 1.0)
+    try:
+        image_info = page.get_image_info()
+    except (AttributeError, RuntimeError):
+        return False
+
+    largest_image_area = 0.0
+    for image in image_info:
+        bbox = image.get("bbox")
+        if not bbox:
+            continue
+        image_width = max(0.0, float(bbox[2]) - float(bbox[0]))
+        image_height = max(0.0, float(bbox[3]) - float(bbox[1]))
+        largest_image_area = max(largest_image_area, image_width * image_height)
+
+    return largest_image_area / page_area >= 0.35
 
 
 def detect_drawing_boundary(page: Any, width: float, height: float) -> Dict[str, Any]:
@@ -349,7 +359,10 @@ def identify_view_for_point(norm_x: float, norm_y: float, view_regions: List[Dic
     return closest_view
 
 
-def parse_dimension_string(text: str) -> Optional[Dict[str, Any]]:
+def parse_dimension_string(
+    text: str,
+    allow_small_nominal: bool = False,
+) -> Optional[Dict[str, Any]]:
     """
     Parses dimension text string into nominal, upper tolerance, lower tolerance, unit, and prefix.
     Filters out metadata text, general notes, item numbers, beam/column labels, and non-dimension CAD text.
@@ -610,7 +623,12 @@ def parse_dimension_string(text: str) -> Optional[Dict[str, Any]]:
         nominal = float(nom_match.group(1))
         # Filter single-digit whole numbers without decimals (e.g. "1", "2", "3", "4", "5", "6", "7", "8", "9")
         # unless accompanied by units or decimals, to avoid ballooning general list item numbers or beam indices
-        if nominal.is_integer() and nominal < 10 and not re.search(r'(mm|m|cm|in|\"|\'|°)', clean_text, re.IGNORECASE):
+        if (
+            nominal.is_integer()
+            and nominal < 10
+            and not allow_small_nominal
+            and not re.search(r'(mm|m|cm|in|\"|\'|°)', clean_text, re.IGNORECASE)
+        ):
             return None
 
         # Ignore huge numbers like part numbers (e.g. 13523526)
@@ -718,14 +736,25 @@ def extract_text_at_coordinate(file_path: str, page_number: int, norm_x: float, 
         }
 
 
-def extract_all_dimensions_from_page(file_path: str, page_number: int = 1) -> Dict[str, Any]:
+def extract_all_dimensions_from_page(
+    file_path: str,
+    page_number: int = 1,
+    extraction_mode: str = "auto",
+) -> Dict[str, Any]:
     """
     Scans entire PDF page and automatically finds all dimension callouts with tolerances.
-    Uses Hybrid approach: PyMuPDF vector blocks + EasyOCR fallback for scanned/image drawings.
+    Uses PyMuPDF vector extraction plus GLM-OCR for explicitly selected scanned/image drawings.
     ENHANCED: Comprehensive false-positive filtering using drawing boundaries, pattern matching,
     and spatial analysis to eliminate sheet borders, grid labels, title blocks, and metadata.
     FIXED: Merges nearby text spans to capture tolerance annotations and improves border filtering.
     """
+    if extraction_mode not in {"auto", "vector", "non-vector"}:
+        return {
+            "success": False,
+            "error": "extractionMode must be auto, vector, or non-vector",
+            "items": [],
+        }
+
     try:
         doc = fitz.open(file_path)
         if page_number < 1 or page_number > len(doc):
@@ -1000,115 +1029,124 @@ def extract_all_dimensions_from_page(file_path: str, page_number: int = 1) -> Di
                     "extractionMode": "VECTOR_AUTOMATIC"
                 })
 
-        # Stage 2: OCR Extraction for Scanned / Raster Image PDF Drawings
-        # DISABLED: OCR turned off to revert to pure vector-only mode
-        # To re-enable mixed PDF support, change run_ocr to True
         ocr_detected = []
-        run_ocr = False  # ← DISABLED: Set to True to enable OCR and mixed PDF support
-        
-        # Original behavior: Only run OCR if vector finds nothing
-        if len(detected) == 0:
-            run_ocr = True  # Fallback for pure scanned PDFs
-            print(f"No vector dimensions found, enabling OCR fallback for scanned PDF")
-        
-        if run_ocr:
-            reader = get_ocr_reader()
-            if reader:
-                pix = page.get_pixmap(dpi=150)
-                try:
-                    from PIL import Image
-                    import io
-                    pil_img = Image.open(io.BytesIO(pix.tobytes("png")))
-                    w, h = pil_img.size
-                    max_dim = 1800
-                    if max(w, h) > max_dim:
-                        scale = max_dim / float(max(w, h))
-                        new_w, new_h = int(w * scale), int(h * scale)
-                        pil_img = pil_img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+        # Stage 2b: Local AI extraction for image-based pages only.
+        # This is intentionally separate from the vector extraction stage above.
+        local_ai_error = None
+        local_ai_enabled = (
+            extraction_mode == "non-vector"
+            or (
+                extraction_mode == "auto"
+                and is_raster_page(page, width, height, len(words))
+            )
+        )
+        if extraction_mode == "vector":
+            local_ai_enabled = False
+        if local_ai_enabled:
+            try:
+                from .local_ai_dimension_extractor import (
+                    LocalAIExtractionError,
+                    extract_page_dimensions,
+                )
+            except ImportError:
+                import sys
+                import os
+                current_dir = os.path.dirname(os.path.abspath(__file__))
+                sys.path.insert(0, current_dir)
+                from local_ai_dimension_extractor import (
+                    LocalAIExtractionError,
+                    extract_page_dimensions,
+                )
 
-                    buf = io.BytesIO()
-                    pil_img.save(buf, format="PNG")
-                    img_bytes = buf.getvalue()
-                    img_w, img_h = pil_img.size
-                except Exception as img_err:
-                    print("Image resize fallback error:", img_err)
-                    img_bytes = pix.tobytes("png")
-                    img_w, img_h = pix.width, pix.height
-
-                ocr_results = reader.readtext(img_bytes)
-
-                for bbox, text, prob in ocr_results:
-                    if prob < 0.20 or not text or not any(char.isdigit() for char in text):
+            try:
+                ai_result = extract_page_dimensions(page)
+                accepted_ai_items = []
+                for item in ai_result["items"]:
+                    ai_text = item["rawText"]
+                    if (
+                        re.match(r"^\s*\d+(?:[.,]\d+)?\s+[A-Z](?:\s+[A-Z])+\s*$", ai_text)
+                        or re.search(
+                            r"(?:[Ø⌀]?\s*\d+(?:[.,]\d+)?)\s*[*xX]?\s*[A-Z](?:\s+[A-Z]){1,}",
+                            ai_text,
+                        )
+                    ):
+                        filter_stats["revision_table"] += 1
                         continue
-
-                    parsed = parse_dimension_string(text)
-                    if parsed and parsed.get("found"):
+                    parsed_ai = parse_dimension_string(
+                        item["rawText"],
+                        allow_small_nominal=True,
+                    )
+                    if parsed_ai and parsed_ai.get("found"):
                         filter_stats["total_candidates"] += 1
-                        
-                        # bbox format: [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
-                        xs = [p[0] for p in bbox]
-                        ys = [p[1] for p in bbox]
-                        min_x, max_x = min(xs), max(xs)
-                        min_y, max_y = min(ys), max(ys)
-                        cx = sum(xs) / len(xs)
-                        cy = sum(ys) / len(ys)
-
-                        norm_x = round(float(cx) / img_w, 4)
-                        norm_y = round(float(cy) / img_h, 4)
-                        
-                        bbox_width = (max_x - min_x) / img_w
-                        bbox_height = (max_y - min_y) / img_h
-                        
-                        # Apply same filters as vector extraction
-                        if is_sheet_border_annotation(text, norm_x, norm_y, bbox_width, bbox_height):
+                        ai_bbox = item.get("bbox", {})
+                        ai_bbox_width = max(
+                            0.0, ai_bbox.get("x1", 0.0) - ai_bbox.get("x0", 0.0)
+                        )
+                        ai_bbox_height = max(
+                            0.0, ai_bbox.get("y1", 0.0) - ai_bbox.get("y0", 0.0)
+                        )
+                        if is_sheet_border_annotation(
+                            item["rawText"],
+                            item["normX"],
+                            item["normY"],
+                            ai_bbox_width,
+                            ai_bbox_height,
+                        ):
                             filter_stats["sheet_border"] += 1
                             continue
-                        
-                        if drawing_boundary["confidence"] > 0.6:
-                            if not is_within_drawing_boundary(norm_x, norm_y, drawing_boundary, tolerance=0.03):
-                                filter_stats["outside_drawing"] += 1
-                                continue
-                        
-                        if is_in_title_block(norm_x, norm_y, title_block_region):
+                        if drawing_boundary["confidence"] > 0.6 and not is_within_drawing_boundary(
+                            item["normX"],
+                            item["normY"],
+                            drawing_boundary,
+                            tolerance=0.06,
+                        ):
+                            filter_stats["outside_drawing"] += 1
+                            continue
+                        if is_in_title_block(
+                            item["normX"], item["normY"], title_block_region
+                        ):
                             filter_stats["title_block"] += 1
                             continue
-                        
-                        if is_revision_table_text(text, norm_x, norm_y):
+                        if is_revision_table_text(
+                            item["rawText"], item["normX"], item["normY"]
+                        ):
                             filter_stats["revision_table"] += 1
                             continue
-
-                        coord_key = (round(norm_x, 2), round(norm_y, 2))
-                        if coord_key in seen_coords:
-                            filter_stats["duplicate"] += 1
-                            continue
-                        seen_coords.add(coord_key)
-                        
                         filter_stats["accepted"] += 1
-                        
-                        # Determine view
-                        view_id = identify_view_for_point(norm_x, norm_y, view_regions)
-
-                        ocr_detected.append({
-                            "normX": norm_x,
-                            "normY": norm_y,
-                            "bbox": {
-                                "x0": round(float(min_x) / img_w, 4),
-                                "y0": round(float(min_y) / img_h, 4),
-                                "x1": round(float(max_x) / img_w, 4),
-                                "y1": round(float(max_y) / img_h, 4)
-                            },
-                            "rawText": parsed["rawText"],
-                            "nominalValue": parsed["nominalValue"],
-                            "upperTolerance": parsed["upperTolerance"],
-                            "lowerTolerance": parsed["lowerTolerance"],
-                            "unit": parsed["unit"],
-                            "prefix": parsed.get("prefix", ""),
-                            "dimensionType": parsed.get("dimensionType", "LINEAR"),
-                            "isReference": parsed.get("isReference", False),
-                            "confidence": parsed.get("confidence", 0.7) * prob,
-                            "viewId": view_id,
-                            "extractionMode": "OCR_AUTOMATIC"
-                        })
+                        item.update(
+                            {
+                                "nominalValue": parsed_ai["nominalValue"],
+                                "upperTolerance": parsed_ai["upperTolerance"],
+                                "lowerTolerance": parsed_ai["lowerTolerance"],
+                                "unit": parsed_ai["unit"],
+                                "prefix": parsed_ai.get("prefix", ""),
+                                "isReference": parsed_ai.get("isReference", False),
+                                "dimensionType": (
+                                    item.get("type", "").upper()
+                                    if item.get("type") in {
+                                        "angular",
+                                        "diameter",
+                                        "radius",
+                                        "tolerance",
+                                        "reference",
+                                        "thread",
+                                    }
+                                    else parsed_ai.get("dimensionType", "LINEAR")
+                                ),
+                                "viewId": identify_view_for_point(
+                                    item["normX"], item["normY"], view_regions
+                                ),
+                            }
+                        )
+                        accepted_ai_items.append(item)
+                ocr_detected.extend(accepted_ai_items)
+                filter_stats["local_ai_crop_count"] = ai_result["cropCount"]
+                filter_stats["local_ai_errors"] = ai_result.get("errors", [])
+                filter_stats["ocr_provider"] = ai_result.get("ocrProvider", "ollama")
+            except LocalAIExtractionError as ai_err:
+                local_ai_error = str(ai_err)
+                filter_stats["local_ai_error"] = local_ai_error
+                print(f"Local AI extraction failed for page {page_number}: {local_ai_error}")
         
         # Stage 3: Vector-OCR Fusion and Deduplication
         # CRITICAL NEW STAGE: Merge vector and OCR results, removing duplicates
@@ -1183,7 +1221,11 @@ def extract_all_dimensions_from_page(file_path: str, page_number: int = 1) -> Di
             "diagnostics": {
                 "drawingBoundary": drawing_boundary,
                 "titleBlock": title_block_region,
-                "filterStats": filter_stats
+                "filterStats": filter_stats,
+                "localAI": {
+                    "enabled": local_ai_enabled,
+                    "error": local_ai_error
+                }
             }
         }
     except Exception as e:

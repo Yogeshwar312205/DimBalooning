@@ -66,6 +66,27 @@ The system now handles complex engineering drawings with significantly improved 
 - Node.js >= 18.x
 - Python >= 3.10
 - Docker & Docker Compose (Optional for containerized run)
+- Ollama with the local `glm-ocr` model for scanned/image-based PDF dimension extraction
+
+For scanned/image-based PDF pages, start Ollama locally and pull the model before starting the
+PDF service:
+```bash
+ollama serve
+ollama pull glm-ocr
+```
+Vector PDF extraction remains unchanged. Image-backed pages use nine sequential 300-DPI crops
+with 18% overlap; mixed pages fuse their vector and OCR/GLM-OCR detections. Set
+`OLLAMA_DIMENSION_MODEL` or `OLLAMA_TIMEOUT_SECONDS` to override local defaults. EasyOCR uses
+Non-vector pages use only the local GLM-OCR model through Ollama; EasyOCR and PyTorch are not
+required by the PDF service.
+
+This workspace uses `D:\DimBalooning\venv` with Python 3.13. Install the PDF service dependencies
+with the regular CPU-compatible packages:
+```powershell
+& .\venv\Scripts\python.exe -m pip install --timeout 1800 --retries 10 -r pdf-service\requirements.txt
+```
+If the venv does not exist, create it with an installed interpreter, for example:
+`py -3.13 -m venv venv`.
 
 ### Option A: Local Development Run
 
@@ -77,6 +98,7 @@ python -m venv venv
 venv\Scripts\activate
 pip install -r requirements.txt
 uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 ```
 
 2. **Initialize Backend API & Database**:

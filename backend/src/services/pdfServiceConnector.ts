@@ -29,13 +29,18 @@ export async function extractDimensionFromPdf(params: ExtractDimensionParams) {
   }
 }
 
-export async function extractAllDimensionsFromPdf(filePath: string, pageNumber: number = 1) {
+export async function extractAllDimensionsFromPdf(
+  filePath: string,
+  pageNumber: number = 1,
+  extractionMode: 'auto' | 'vector' | 'non-vector' = 'auto'
+) {
   try {
     const response = await axios.post(`${config.pdfServiceUrl}/api/pdf/extract-all`, {
       filePath,
-      pageNumber
+      pageNumber,
+      extractionMode
     }, {
-      timeout: 180000
+      timeout: 600000
     });
     return response.data;
   } catch (error: any) {

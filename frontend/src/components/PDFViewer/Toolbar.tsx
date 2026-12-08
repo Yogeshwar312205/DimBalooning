@@ -11,8 +11,9 @@ import {
   ChevronLeft,
   ChevronRight,
   Trash2,
-  Sparkles,
-  RefreshCw
+  RefreshCw,
+  FileText,
+  Image
 } from 'lucide-react';
 
 interface ToolbarProps {
@@ -36,10 +37,10 @@ export const Toolbar: React.FC<ToolbarProps> = ({ totalPages }) => {
 
   const [isDetecting, setIsDetecting] = useState(false);
 
-  const handleAutoDetect = async () => {
+  const handleAutoDetect = async (extractionMode: 'vector' | 'non-vector') => {
     setIsDetecting(true);
     try {
-      const res = await autoDetectAllBalloons();
+      const res = await autoDetectAllBalloons(extractionMode);
       if (res && res.count > 0) {
         alert(`Successfully detected and created ${res.count} dimension balloons!`);
       } else {
@@ -114,17 +115,22 @@ export const Toolbar: React.FC<ToolbarProps> = ({ totalPages }) => {
 
         {/* Prominent Auto Detect All Button */}
         <button
-          onClick={handleAutoDetect}
+          onClick={() => handleAutoDetect('vector')}
           disabled={isDetecting}
-          className="flex items-center gap-2 px-3.5 py-2 bg-gradient-to-r from-amber-500 via-orange-500 to-amber-600 hover:from-amber-400 hover:to-orange-500 text-white text-xs font-extrabold rounded-xl shadow-md shadow-amber-500/20 transition-all disabled:opacity-50"
-          title="Automatically detect and balloon all dimensions on this drawing page"
+          className="flex items-center gap-2 px-3 py-2 bg-blue-600 hover:bg-blue-500 text-white text-xs font-extrabold rounded-xl shadow-md transition-all disabled:opacity-50"
+          title="Detect selectable vector PDF dimensions without OCR"
         >
-          {isDetecting ? (
-            <RefreshCw className="w-4 h-4 animate-spin" />
-          ) : (
-            <Sparkles className="w-4 h-4" />
-          )}
-          <span>Auto Detect All</span>
+          {isDetecting ? <RefreshCw className="w-4 h-4 animate-spin" /> : <FileText className="w-4 h-4" />}
+          <span>Vector PDF</span>
+        </button>
+        <button
+          onClick={() => handleAutoDetect('non-vector')}
+          disabled={isDetecting}
+          className="flex items-center gap-2 px-3 py-2 bg-orange-600 hover:bg-orange-500 text-white text-xs font-extrabold rounded-xl shadow-md transition-all disabled:opacity-50"
+          title="Render scanned PDF and detect dimensions with OCR"
+        >
+          {isDetecting ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Image className="w-4 h-4" />}
+          <span>Scanned PDF</span>
         </button>
       </div>
 

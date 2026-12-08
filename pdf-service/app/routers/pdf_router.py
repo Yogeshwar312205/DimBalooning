@@ -18,6 +18,7 @@ class ExtractTextRequest(BaseModel):
 class ExtractAllRequest(BaseModel):
     filePath: str
     pageNumber: int = 1
+    extractionMode: str = "auto"
 
 class BalloonMarkupItem(BaseModel):
     pageNumber: int = 1
@@ -46,7 +47,11 @@ def extract_all(req: ExtractAllRequest):
     if not os.path.exists(req.filePath):
         raise HTTPException(status_code=404, detail=f"PDF file not found at {req.filePath}")
     
-    result = extract_all_dimensions_from_page(req.filePath, req.pageNumber)
+    result = extract_all_dimensions_from_page(
+        req.filePath,
+        req.pageNumber,
+        req.extractionMode,
+    )
     return result
 
 @router.post("/generate-markup")
