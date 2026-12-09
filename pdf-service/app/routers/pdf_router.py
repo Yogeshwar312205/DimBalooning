@@ -18,6 +18,7 @@ class ExtractTextRequest(BaseModel):
 class ExtractAllRequest(BaseModel):
     filePath: str
     pageNumber: int = 1
+    forceAI: bool = False  # NEW: Force Gemini Vision AI analysis
     extractionMode: str = "auto"
 
 class BalloonMarkupItem(BaseModel):
@@ -43,15 +44,20 @@ def extract_text(req: ExtractTextRequest):
     return result
 
 @router.post("/extract-all")
-def extract_all(req: ExtractAllRequest):
+async def extract_all(req: ExtractAllRequest):
     if not os.path.exists(req.filePath):
         raise HTTPException(status_code=404, detail=f"PDF file not found at {req.filePath}")
     
-    result = extract_all_dimensions_from_page(
+    result = await extract_all_dimensions_from_page(
         req.filePath,
         req.pageNumber,
-        req.extractionMode,
+        extraction_mode=req.extractionMode,
+        force_ai=req.forceAI
     )
+    
+    if not result.get("success"):
+        raise HTTPException(status_code=500, detail=result.get("error", "Extraction failed"))
+    
     return result
 
 @router.post("/generate-markup")

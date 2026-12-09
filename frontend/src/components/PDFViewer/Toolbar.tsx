@@ -13,7 +13,8 @@ import {
   Trash2,
   RefreshCw,
   FileText,
-  Image
+  Image,
+  Sparkles  // NEW: Icon for AI Analysis button
 } from 'lucide-react';
 
 interface ToolbarProps {
@@ -37,7 +38,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({ totalPages }) => {
 
   const [isDetecting, setIsDetecting] = useState(false);
 
-  const handleAutoDetect = async (extractionMode: 'vector' | 'non-vector') => {
+  const handleAutoDetect = async (extractionMode: 'vector' | 'non-vector' | 'ai') => {
     setIsDetecting(true);
     try {
       const res = await autoDetectAllBalloons(extractionMode);
@@ -131,6 +132,16 @@ export const Toolbar: React.FC<ToolbarProps> = ({ totalPages }) => {
         >
           {isDetecting ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Image className="w-4 h-4" />}
           <span>Scanned PDF</span>
+        </button>
+        {/* NEW: AI Analysis Button */}
+        <button
+          onClick={() => handleAutoDetect('ai')}
+          disabled={isDetecting}
+          className="flex items-center gap-2 px-3 py-2 bg-purple-600 hover:bg-purple-500 text-white text-xs font-extrabold rounded-xl shadow-md transition-all disabled:opacity-50"
+          title="AI-powered dimension detection using Gemini Vision (works on both vector and scanned PDFs)"
+        >
+          {isDetecting ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
+          <span>AI Analysis</span>
         </button>
       </div>
 

@@ -251,9 +251,9 @@ export async function autoDetectBalloons(req: AuthRequest, res: Response) {
       return res.status(404).json({ error: `PDF file not found on server disk at ${drawingPath}` });
     }
 
-    if (!['auto', 'vector', 'non-vector'].includes(extractionMode)) {
+    if (!['auto', 'vector', 'non-vector', 'ai'].includes(extractionMode)) {
       return res.status(400).json({
-        error: 'extractionMode must be auto, vector, or non-vector'
+        error: 'extractionMode must be auto, vector, non-vector, or ai'
       });
     }
 

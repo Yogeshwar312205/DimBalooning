@@ -1,7 +1,66 @@
 import fitz  # PyMuPDF
 import os
 import re
+import json
+import asyncio
+import time
+import math
+import cv2
+import numpy as np
 from typing import Dict, Any, Optional, List
+from PIL import Image
+import io
+from dotenv import load_dotenv
+
+load_dotenv()
+
+# Gemini Vision AI Configuration
+raw_keys = os.getenv("GEMINI_API_KEYS") or os.getenv("GEMINI_API_KEY", "")
+API_KEYS = [k.strip() for k in raw_keys.split(",") if k.strip()]
+VISION_MODEL = os.getenv("VISION_MODEL", "gemini-2.0-flash-exp")
+CONCURRENCY_LIMIT = int(os.getenv("CONCURRENCY_LIMIT", "1"))
+
+# Debug: Print loaded configuration
+print(f"🔑 [Gemini Config] Loaded {len(API_KEYS)} API key(s)")
+if API_KEYS:
+    print(f"🔑 [Gemini Config] First key starts with: {API_KEYS[0][:10]}...")
+print(f"🔑 [Gemini Config] Model: {VISION_MODEL}")
+print(f"🔑 [Gemini Config] Concurrency: {CONCURRENCY_LIMIT}")
+
+semaphore = asyncio.Semaphore(CONCURRENCY_LIMIT)
+
+
+class GeminiKeyPool:
+    def __init__(self, keys: List[str]):
+        self.keys = keys
+        self.current_index = 0
+        self._clients: Dict[str, Any] = {}
+        self._lock = asyncio.Lock()
+
+    def get_client(self):
+        if not self.keys:
+            return None
+        key = self.keys[self.current_index]
+        if key not in self._clients:
+            try:
+                from google import genai
+                self._clients[key] = genai.Client(api_key=key)
+            except Exception as e:
+                print(f"❌ [Gemini Key-Pool] Error initializing client for key #{self.current_index + 1}:", e)
+                return None
+        return self._clients[key]
+
+    async def rotate_key(self) -> bool:
+        async with self._lock:
+            if len(self.keys) <= 1:
+                return False
+            old_idx = self.current_index
+            self.current_index = (self.current_index + 1) % len(self.keys)
+            print(f"🔄 [Gemini Key-Pool] Rotated from Key #{old_idx + 1} to Key #{self.current_index + 1} of {len(self.keys)}")
+            return True
+
+
+key_pool = GeminiKeyPool(API_KEYS)
 
 def is_raster_page(page: Any, width: float, height: float, word_count: int) -> bool:
     """Detect full-page scans without treating small raster logos as scanned pages."""
@@ -114,6 +173,213 @@ def detect_drawing_boundary(page: Any, width: float, height: float) -> Dict[str,
         "confidence": 0.5,
         "type": "fallback"
     }
+
+
+def _sync_gemini_call(client, tile_pil: Image.Image, prompt: str):
+    """Synchronous Gemini API call wrapper for asyncio.to_thread compatibility."""
+    from google.genai import types
+    return client.models.generate_content(
+        model=VISION_MODEL,
+        contents=[prompt, tile_pil],
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            temperature=0.0
+        )
+    )
+
+
+async def call_gemini_vision_tile(tile_pil: Image.Image, tile_id: int) -> List[Dict[str, Any]]:
+    """
+    Calls Gemini Vision API for a single tile with retry logic and key rotation.
+    Returns list of detected dimensions with bbox coordinates.
+    """
+    client = key_pool.get_client()
+    if not client:
+        return []
+    
+    prompt = """
+    Extract ALL dimensional callouts, tolerances, radii, and diameters from this engineering drawing tile.
+    Return strictly JSON matching this schema:
+    {
+      "dimensions": [
+        {
+          "dimensionText": "exact text e.g. ∅ 50.0 ± 0.1",
+          "nominalValue": 50.0,
+          "upperTolerance": 0.1,
+          "lowerTolerance": -0.1,
+          "unit": "mm",
+          "bbox": [ymin, xmin, ymax, xmax]
+        }
+      ]
+    }
+    If none exist, return {"dimensions": []}
+    """
+    
+    async with semaphore:
+        max_attempts = max(3, len(key_pool.keys) * 2)
+        for attempt in range(max_attempts):
+            try:
+                active_client = key_pool.get_client()
+                # 25-second timeout to prevent network deadlocks
+                response = await asyncio.wait_for(
+                    asyncio.to_thread(_sync_gemini_call, active_client, tile_pil, prompt),
+                    timeout=25.0
+                )
+                raw_text = response.text.strip() if response.text else ""
+                if raw_text.startswith("```json"):
+                    raw_text = raw_text[7:]
+                if raw_text.endswith("```"):
+                    raw_text = raw_text[:-3]
+                print(f"✅ [Gemini AI] Tile {tile_id} finished successfully.")
+                return json.loads(raw_text.strip()).get("dimensions", [])
+            except asyncio.TimeoutError:
+                print(f"⏱️ [Gemini AI] Tile {tile_id} timed out. Rotating key and retrying...")
+                await key_pool.rotate_key()
+            except Exception as ex:
+                err_msg = str(ex)
+                if "429" in err_msg or "RESOURCE_EXHAUSTED" in err_msg:
+                    rotated = await key_pool.rotate_key()
+                    if rotated:
+                        print(f"🔄 [Vision Fallback] 429 on tile {tile_id}. Swapped API key -> retrying...")
+                        await asyncio.sleep(0.5)
+                        continue
+                    else:
+                        await asyncio.sleep(8.0)
+                elif "503" in err_msg or "UNAVAILABLE" in err_msg:
+                    # Server overload - wait and retry with same or different key
+                    if attempt < max_attempts - 1:  # Don't retry on last attempt
+                        wait_time = 2.0 * (attempt + 1)  # Exponential backoff: 2s, 4s, 6s...
+                        print(f"⏳ [Vision Fallback] 503 on tile {tile_id}. Server overloaded, waiting {wait_time}s before retry {attempt+1}/{max_attempts}...")
+                        await asyncio.sleep(wait_time)
+                        # Optionally rotate key to try a different one
+                        if attempt % 2 == 0:  # Rotate every other attempt
+                            await key_pool.rotate_key()
+                        continue
+                    else:
+                        print(f"❌ [Vision Fallback] Error on tile {tile_id}: {ex}")
+                        return []
+                else:
+                    print(f"❌ [Vision Fallback] Error on tile {tile_id}: {ex}")
+                    return []
+        return []
+
+
+async def extract_scanned_dimensions_gemini(page: fitz.Page, force_grid: int = 0) -> List[Dict[str, Any]]:
+    """
+    Gemini Vision AI extraction with smart grid tiling based on drawing complexity.
+    Returns list of detected dimensions with normalized coordinates.
+    """
+    client = key_pool.get_client()
+    if not client:
+        return []
+    
+    # CLAMP RESOLUTION TO PREVENT HUGE MEMORY SPIKES ON A1/A0 ARCHITECTURAL SHEETS
+    rect = page.rect
+    max_side = max(rect.width, rect.height)
+    target_dpi = 150.0 if max_side > 1500 else 200.0
+    scale = target_dpi / 72.0
+    print(f"🖼️ [Rasterizer] Rendering PDF page (Scale: {scale:.2f}x)...")
+    
+    pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
+    img_pil = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+    w, h = img_pil.size
+    print(f"🖼️ [Rasterizer] Rendered dimensions: {w}x{h} px")
+    
+    # Fast edge density calculation for smart grid sizing
+    small_for_canny = cv2.resize(np.array(img_pil), (800, int(800 * (h / w))))
+    gray = cv2.cvtColor(small_for_canny, cv2.COLOR_RGB2GRAY)
+    edges = cv2.Canny(gray, 50, 150)
+    density = np.count_nonzero(edges) / float(edges.size)
+    
+    if force_grid > 0:
+        grid_dim = force_grid
+    else:
+        grid_dim = 3 if density > 0.035 else 2
+    
+    print(f"🗺️ [Smart Router] Drawing Edge Density: {density:.4f} -> Slicing into {grid_dim}x{grid_dim} Grid ({grid_dim*grid_dim} AI API Calls)")
+    
+    # Create overlapping tiles to prevent edge-case dimension splitting
+    base_w, base_h = w / grid_dim, h / grid_dim
+    overlap_x, overlap_y = base_w * 0.15, base_h * 0.15
+    tiles = []
+    tile_id = 0
+    
+    for r in range(grid_dim):
+        for c in range(grid_dim):
+            x_min = max(0, int(c * base_w - (overlap_x if c > 0 else 0)))
+            x_max = min(w, int((c + 1) * base_w + (overlap_x if c < grid_dim - 1 else 0)))
+            y_min = max(0, int(r * base_h - (overlap_y if r > 0 else 0)))
+            y_max = min(h, int((r + 1) * base_h + (overlap_y if r < grid_dim - 1 else 0)))
+            
+            tile_crop = img_pil.crop((x_min, y_min, x_max, y_max))
+            tiles.append({
+                "tileId": tile_id,
+                "image": tile_crop,
+                "normBounds": (x_min / w, y_min / h, x_max / w, y_max / h)
+            })
+            tile_id += 1
+    
+    print(f"🚀 [Gemini AI] Launching {len(tiles)} concurrent vision tile requests...")
+    tasks = [call_gemini_vision_tile(t["image"], t["tileId"]) for t in tiles]
+    all_dims = await asyncio.gather(*tasks)
+    
+    # Map tile-local coordinates to global page coordinates
+    raw_detections = []
+    for tile, dims in zip(tiles, all_dims):
+        x0_norm, y0_norm, x1_norm, y1_norm = tile["normBounds"]
+        for d in dims:
+            bbox = d.get("bbox", [500, 500, 500, 500])
+            ymin, xmin, ymax, xmax = bbox[0]/1000.0, bbox[1]/1000.0, bbox[2]/1000.0, bbox[3]/1000.0
+            cx, cy = (xmin + xmax) / 2.0, (ymin + ymax) / 2.0
+            
+            # Transform tile-local coordinates to global page coordinates
+            global_x = round(max(0.01, min(0.99, x0_norm + (cx * (x1_norm - x0_norm)))), 4)
+            global_y = round(max(0.01, min(0.99, y0_norm + (cy * (y1_norm - y0_norm)))), 4)
+            
+            raw_detections.append({
+                "normX": global_x,
+                "normY": global_y,
+                "bbox": {
+                    "x0": round(x0_norm + (xmin * (x1_norm - x0_norm)), 4),
+                    "y0": round(y0_norm + (ymin * (y1_norm - y0_norm)), 4),
+                    "x1": round(x0_norm + (xmax * (x1_norm - x0_norm)), 4),
+                    "y1": round(y0_norm + (ymax * (y1_norm - y0_norm)), 4)
+                },
+                "rawText": d.get("dimensionText", ""),
+                "dimensionText": d.get("dimensionText", ""),
+                "nominalValue": d.get("nominalValue", 0.0),
+                "upperTolerance": d.get("upperTolerance", 0.0),
+                "lowerTolerance": d.get("lowerTolerance", 0.0),
+                "unit": d.get("unit", "mm"),
+                "prefix": "",
+                "isAiExtracted": True,
+                "extractionMode": "GEMINI_VISION_AI"
+            })
+    
+    # Deduplicate overlapping detections within 4.5% distance threshold
+    deduped = []
+    for item in raw_detections:
+        # Skip items with invalid data
+        if item.get("normX") is None or item.get("normY") is None:
+            continue
+            
+        is_duplicate = False
+        for ex in deduped:
+            # Check spatial proximity
+            distance = math.hypot(item["normX"] - ex["normX"], item["normY"] - ex["normY"])
+            if distance < 0.045:
+                # Check if nominal values are similar (handle None values)
+                item_nominal = item.get("nominalValue") or 0.0
+                ex_nominal = ex.get("nominalValue") or 0.0
+                if abs(item_nominal - ex_nominal) < 0.05:
+                    is_duplicate = True
+                    break
+        
+        if not is_duplicate:
+            deduped.append(item)
+    
+    print(f"🎉 [Gemini AI] Finished extraction! Discovered {len(deduped)} deduplicated dimensions.")
+    return deduped
 
 
 def detect_title_block_region(page: Any, width: float, height: float) -> Dict[str, Any]:
@@ -736,10 +1002,12 @@ def extract_text_at_coordinate(file_path: str, page_number: int, norm_x: float, 
         }
 
 
-def extract_all_dimensions_from_page(
+async def extract_all_dimensions_from_page(
     file_path: str,
     page_number: int = 1,
     extraction_mode: str = "auto",
+    force_ai: bool = False,
+    force_grid: int = 0,
 ) -> Dict[str, Any]:
     """
     Scans entire PDF page and automatically finds all dimension callouts with tolerances.
@@ -747,14 +1015,8 @@ def extract_all_dimensions_from_page(
     ENHANCED: Comprehensive false-positive filtering using drawing boundaries, pattern matching,
     and spatial analysis to eliminate sheet borders, grid labels, title blocks, and metadata.
     FIXED: Merges nearby text spans to capture tolerance annotations and improves border filtering.
+    NEW: Supports force_ai parameter to skip vector extraction and use Gemini Vision AI directly.
     """
-    if extraction_mode not in {"auto", "vector", "non-vector"}:
-        return {
-            "success": False,
-            "error": "extractionMode must be auto, vector, or non-vector",
-            "items": [],
-        }
-
     try:
         doc = fitz.open(file_path)
         if page_number < 1 or page_number > len(doc):
@@ -764,6 +1026,34 @@ def extract_all_dimensions_from_page(
         rect = page.rect
         width = rect.width
         height = rect.height
+
+        # === FORCE AI MODE: Skip all vector extraction, use Gemini Vision directly ===
+        if force_ai:
+            print("🤖 [AI Analysis Mode] Forcing Gemini Vision extraction, skipping vector text...")
+            start_time = time.time()
+            ai_dimensions = await extract_scanned_dimensions_gemini(page, force_grid)
+            duration = time.time() - start_time
+            
+            return {
+                "success": True,
+                "items": ai_dimensions,
+                "metadata": {
+                    "pageNumber": page_number,
+                    "pageWidth": width,
+                    "pageHeight": height,
+                    "extractionMode": "GEMINI_VISION_AI",
+                    "totalDimensions": len(ai_dimensions),
+                    "processingTimeMs": int(duration * 1000)
+                }
+            }
+
+        # Validate extraction_mode for non-AI paths
+        if extraction_mode not in {"auto", "vector", "non-vector"}:
+            return {
+                "success": False,
+                "error": "extractionMode must be auto, vector, or non-vector",
+                "items": [],
+            }
 
         detected = []
         seen_coords = set()

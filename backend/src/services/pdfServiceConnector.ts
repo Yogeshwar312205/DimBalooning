@@ -32,13 +32,17 @@ export async function extractDimensionFromPdf(params: ExtractDimensionParams) {
 export async function extractAllDimensionsFromPdf(
   filePath: string,
   pageNumber: number = 1,
-  extractionMode: 'auto' | 'vector' | 'non-vector' = 'auto'
+  extractionMode: 'auto' | 'vector' | 'non-vector' | 'ai' = 'auto'  // NEW: Added 'ai'
 ) {
   try {
+    // NEW: Determine if AI should be forced
+    const forceAI = extractionMode === 'ai';
+    
     const response = await axios.post(`${config.pdfServiceUrl}/api/pdf/extract-all`, {
       filePath,
       pageNumber,
-      extractionMode
+      extractionMode,
+      forceAI  // NEW: Pass forceAI parameter
     }, {
       timeout: 600000
     });

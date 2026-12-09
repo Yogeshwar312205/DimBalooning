@@ -41,7 +41,7 @@ interface InspectionStore {
   setOnlineCollaborators: (users: User[]) => void;
   openManualFallbackModal: (coord: ManualPendingCoord) => void;
   closeManualFallbackModal: () => void;
-  autoDetectAllBalloons: (extractionMode?: 'auto' | 'vector' | 'non-vector') => Promise<any>;
+  autoDetectAllBalloons: (extractionMode?: 'auto' | 'vector' | 'non-vector' | 'ai') => Promise<any>;
 }
 
 export const useInspectionStore = create<InspectionStore>((set, get) => ({
